@@ -13,10 +13,13 @@ using DTAClient.DXGUI.Campaign;
 using DTAClient.DXGUI.Generic.LoadGamePanels;
 
 using Microsoft.Xna.Framework;
+using Microsoft.Xna.Framework.Graphics;
 
 using Rampastring.Tools;
 using Rampastring.XNAUI;
 using Rampastring.XNAUI.XNAControls;
+
+using Image = SixLabors.ImageSharp.Image;
 
 namespace DTAClient.DXGUI.Generic
 {
@@ -26,9 +29,15 @@ namespace DTAClient.DXGUI.Generic
     public class GameLoadingWindow : XNAWindow
     {
         private const string SAVED_GAMES_DIRECTORY = "Saved Games";
+        private const string SAVE_GAME_THUMBS_DIRECTORY = "Thumbs";
 
+        private const int DEFAULT_WINDOW_WIDTH = 820;
+        private const int DEFAULT_WINDOW_HEIGHT = 520;
         private const int REPLAY_WINDOW_WIDTH = 700;
         private const int REPLAY_WINDOW_HEIGHT = 575;
+        private const int SAVE_GAME_THUMBNAIL_WINDOW_WIDTH = 820;
+        private const int SAVE_GAME_THUMBNAIL_WIDTH = 320;
+        private const int SAVE_GAME_THUMBNAIL_HEIGHT = 176;
         private const int BUTTON_WIDTH = 110;
         private const int BUTTON_HEIGHT = 23;
         private const int BUTTON_SPACING = 10;
@@ -53,9 +62,14 @@ namespace DTAClient.DXGUI.Generic
 
         private XNAClientTabControl tabControl;
         private ReplaysPanel replaysPanel;
+        private SaveGameThumbnailPanel pnlSaveGamePreview;
 
         private List<SavedGame> savedGames = new List<SavedGame>();
         private bool initialized;
+        private bool showSaveGameThumbnails;
+
+        private string currentThumbnailFileName;
+        private Texture2D currentThumbnail;
 
         private bool IsReplayTabSelected => tabControl != null && tabControl.SelectedTabIndex == REPLAYS_TAB_INDEX;
 
@@ -68,30 +82,26 @@ namespace DTAClient.DXGUI.Generic
 
             ClientRectangle = replaySupport
                 ? new Rectangle(0, 0, REPLAY_WINDOW_WIDTH, REPLAY_WINDOW_HEIGHT)
-                : new Rectangle(0, 0, 600, 380);
+                : new Rectangle(0, 0, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
             CenterOnParent();
 
             if (replaySupport)
                 CreateReplayControls();
 
-            Rectangle listRectangle = replaySupport
-                ? GetReplayContentRectangle()
-                : new Rectangle(13, 13, 574, 317);
+            Rectangle contentRectangle = GetContentRectangle();
 
             lbSaveGameList = new XNAMultiColumnListBox(WindowManager);
             lbSaveGameList.Name = nameof(lbSaveGameList);
-            lbSaveGameList.ClientRectangle = listRectangle;
-            lbSaveGameList.AddColumn("SAVED GAME NAME".L10N("Client:Main:SavedGameNameColumnHeader"), listRectangle.Width - DATE_COLUMN_WIDTH);
+            lbSaveGameList.ClientRectangle = contentRectangle;
+            lbSaveGameList.AddColumn("SAVED GAME NAME".L10N("Client:Main:SavedGameNameColumnHeader"), contentRectangle.Width - DATE_COLUMN_WIDTH);
             lbSaveGameList.AddColumn("DATE / TIME".L10N("Client:Main:SavedGameDateTimeColumnHeader"), DATE_COLUMN_WIDTH);
             lbSaveGameList.BackgroundTexture = AssetLoader.CreateTexture(new Color(0, 0, 0, 128), 1, 1);
             lbSaveGameList.PanelBackgroundDrawMode = PanelBackgroundImageDrawMode.STRETCHED;
             lbSaveGameList.SelectedIndexChanged += ListBox_SelectedIndexChanged;
             lbSaveGameList.AllowKeyboardInput = true;
 
-            int buttonY = replaySupport ? Height - BUTTON_HEIGHT - MARGIN : 345;
-            int launchX = replaySupport
-                ? (Width - ((BUTTON_WIDTH * 3) + (BUTTON_SPACING * 2))) / 2
-                : 125;
+            int buttonY = Height - BUTTON_HEIGHT - MARGIN;
+            int launchX = (Width - ((BUTTON_WIDTH * 3) + (BUTTON_SPACING * 2))) / 2;
 
             btnLaunch = new XNAClientButton(WindowManager);
             btnLaunch.Name = nameof(btnLaunch);
@@ -136,6 +146,14 @@ namespace DTAClient.DXGUI.Generic
             UpdateButtonStates();
         }
 
+        public override void Kill()
+        {
+            if (pnlSaveGamePreview != null)
+                SetThumbnail(null, null);
+
+            base.Kill();
+        }
+
         private void CreateReplayControls()
         {
             tabControl = new XNAClientTabControl(WindowManager);
@@ -162,6 +180,13 @@ namespace DTAClient.DXGUI.Generic
             return new Rectangle(MARGIN, contentTop, Width - (MARGIN * 2), contentHeight);
         }
 
+        private Rectangle GetContentRectangle()
+        {
+            return tabControl != null
+                ? GetReplayContentRectangle()
+                : new Rectangle(13, 13, Width - 26, 457);
+        }
+
         protected override void OnEnabledChanged(object sender, EventArgs args)
         {
             base.OnEnabledChanged(sender, args);
@@ -176,11 +201,17 @@ namespace DTAClient.DXGUI.Generic
             {
                 lbSaveGameList.Disable();
                 replaysPanel.Enable();
+
+                if (pnlSaveGamePreview != null)
+                    pnlSaveGamePreview.Disable();
             }
             else
             {
                 replaysPanel.Disable();
                 lbSaveGameList.Enable();
+
+                if (pnlSaveGamePreview != null && showSaveGameThumbnails)
+                    pnlSaveGamePreview.Enable();
             }
 
             RefreshSelectedTab();
@@ -214,7 +245,82 @@ namespace DTAClient.DXGUI.Generic
             btnDelete.AllowClick = lbSaveGameList.SelectedIndex > -1;
         }
 
-        private void ListBox_SelectedIndexChanged(object sender, EventArgs e) => UpdateButtonStates();
+        private void ListBox_SelectedIndexChanged(object sender, EventArgs e)
+        {
+            UpdateButtonStates();
+            UpdateSaveGamePreview();
+        }
+
+        private void UpdateSaveGameThumbnailLayout()
+        {
+            bool show = HasSaveGameThumbnails();
+
+            if (show == showSaveGameThumbnails && (!show || pnlSaveGamePreview != null))
+                return;
+
+            showSaveGameThumbnails = show;
+
+            // The preview needs room next to the save list, so widen the window when thumbnails exist.
+            int windowWidth;
+
+            if (show)
+                windowWidth = SAVE_GAME_THUMBNAIL_WINDOW_WIDTH;
+            else
+                windowWidth = tabControl != null ? REPLAY_WINDOW_WIDTH : DEFAULT_WINDOW_WIDTH;
+
+            if (Width != windowWidth)
+            {
+                ClientRectangle = new Rectangle(0, 0, windowWidth, Height);
+                CenterOnParent();
+            }
+
+            Rectangle contentRectangle = GetContentRectangle();
+            Rectangle listRectangle = contentRectangle;
+
+            if (show)
+            {
+                if (pnlSaveGamePreview == null)
+                {
+                    pnlSaveGamePreview = new SaveGameThumbnailPanel(WindowManager);
+                    pnlSaveGamePreview.Name = nameof(pnlSaveGamePreview);
+                    AddChild(pnlSaveGamePreview);
+                }
+
+                pnlSaveGamePreview.ClientRectangle = new Rectangle(
+                    contentRectangle.Right - SAVE_GAME_THUMBNAIL_WIDTH, contentRectangle.Y,
+                    SAVE_GAME_THUMBNAIL_WIDTH, SAVE_GAME_THUMBNAIL_HEIGHT);
+
+                listRectangle = new Rectangle(contentRectangle.X, contentRectangle.Y,
+                    contentRectangle.Width - SAVE_GAME_THUMBNAIL_WIDTH - MARGIN, contentRectangle.Height);
+
+                if (IsReplayTabSelected)
+                    pnlSaveGamePreview.Disable();
+                else
+                    pnlSaveGamePreview.Enable();
+            }
+            else if (pnlSaveGamePreview != null)
+            {
+                pnlSaveGamePreview.Disable();
+                SetThumbnail(null, null);
+            }
+
+            ResizeSaveGameList(listRectangle);
+
+            int buttonY = Height - BUTTON_HEIGHT - MARGIN;
+            int launchX = (Width - ((BUTTON_WIDTH * 3) + (BUTTON_SPACING * 2))) / 2;
+
+            btnLaunch.ClientRectangle = new Rectangle(launchX, buttonY, BUTTON_WIDTH, BUTTON_HEIGHT);
+            btnDelete.ClientRectangle = new Rectangle(btnLaunch.Right + 10, buttonY, BUTTON_WIDTH, BUTTON_HEIGHT);
+            btnCancel.ClientRectangle = new Rectangle(btnDelete.Right + 10, buttonY, BUTTON_WIDTH, BUTTON_HEIGHT);
+        }
+
+        private void ResizeSaveGameList(Rectangle rectangle)
+        {
+            // Resize the name column before resizing the list, because the list box adjusts
+            // the width of its last column to fill the remaining space.
+            lbSaveGameList.ChangeColumnWidth(0, rectangle.Width - DATE_COLUMN_WIDTH);
+            lbSaveGameList.ClientRectangle = rectangle;
+        }
 
         public void Open()
         {
@@ -365,6 +471,8 @@ namespace DTAClient.DXGUI.Generic
 
         public void ListSaves()
         {
+            UpdateSaveGameThumbnailLayout();
+
             savedGames.Clear();
             lbSaveGameList.ClearItems();
             lbSaveGameList.SelectedIndex = -1;
@@ -374,6 +482,7 @@ namespace DTAClient.DXGUI.Generic
             if (!savedGamesDirectoryInfo.Exists)
             {
                 Logger.Log("Saved Games directory not found!");
+                UpdateSaveGamePreview();
                 return;
             }
 
@@ -395,6 +504,8 @@ namespace DTAClient.DXGUI.Generic
                     sg.LastModified.ToString() };
                 lbSaveGameList.AddItem(item, true);
             }
+
+            UpdateSaveGamePreview();
         }
 
         private void ParseSaveGame(string fileName)
@@ -404,6 +515,162 @@ namespace DTAClient.DXGUI.Generic
             SavedGame sg = new SavedGame(shortName);
             if (sg.ParseInfo())
                 savedGames.Add(sg);
+        }
+
+        private void UpdateSaveGamePreview()
+        {
+            if (pnlSaveGamePreview == null || !showSaveGameThumbnails)
+                return;
+
+            SavedGame selectedSaveGame = null;
+
+            if (lbSaveGameList.SelectedIndex > -1 && lbSaveGameList.SelectedIndex < savedGames.Count)
+                selectedSaveGame = savedGames[lbSaveGameList.SelectedIndex];
+
+            if (selectedSaveGame == null)
+            {
+                SetThumbnail(null, null);
+                return;
+            }
+
+            if (selectedSaveGame.FileName == currentThumbnailFileName)
+                return;
+
+            SetThumbnail(selectedSaveGame.FileName, LoadThumbnail(selectedSaveGame.FileName));
+        }
+
+        private void SetThumbnail(string fileName, Texture2D thumbnail)
+        {
+            currentThumbnailFileName = fileName;
+
+            if (currentThumbnail != thumbnail)
+            {
+                currentThumbnail?.Dispose();
+                currentThumbnail = thumbnail;
+            }
+
+            pnlSaveGamePreview.SetThumbnail(currentThumbnail);
+            pnlSaveGamePreview.PlaceholderText = fileName == null
+                ? null
+                : "No preview available.".L10N("Client:Main:SavedGamePreviewUnavailable");
+        }
+
+        private Texture2D LoadThumbnail(string saveGameFileName)
+        {
+            FileInfo thumbnailFile = GetThumbnailFile(saveGameFileName);
+
+            if (thumbnailFile == null)
+                return null;
+
+            try
+            {
+                using (Image image = Image.Load(thumbnailFile.FullName))
+                {
+                    return AssetLoader.TextureFromImage(image);
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Log("Failed to load saved game thumbnail " + thumbnailFile.FullName + ": " + ex.Message);
+                return null;
+            }
+        }
+
+        private static FileInfo GetThumbnailFile(string saveGameFileName)
+        {
+            string thumbnailBaseName = Path.GetFileNameWithoutExtension(saveGameFileName);
+
+            FileInfo thumbnailFile = SafePath.GetFile(ProgramConstants.GamePath,
+                SAVED_GAMES_DIRECTORY, SAVE_GAME_THUMBS_DIRECTORY, thumbnailBaseName + ".bmp");
+
+            if (thumbnailFile.Exists)
+                return thumbnailFile;
+
+            thumbnailFile = SafePath.GetFile(ProgramConstants.GamePath,
+                SAVED_GAMES_DIRECTORY, SAVE_GAME_THUMBS_DIRECTORY, thumbnailBaseName + ".BMP");
+
+            return thumbnailFile.Exists ? thumbnailFile : null;
+        }
+
+        /// <summary>
+        /// Returns whether at least one saved game has a thumbnail. This way the preview pane
+        /// is only reserved for mods that actually provide save game thumbnails.
+        /// </summary>
+        private static bool HasSaveGameThumbnails()
+        {
+            DirectoryInfo savedGamesDirectory = SafePath.GetDirectory(ProgramConstants.GamePath,
+                SAVED_GAMES_DIRECTORY);
+            DirectoryInfo thumbnailsDirectory = SafePath.GetDirectory(ProgramConstants.GamePath,
+                SAVED_GAMES_DIRECTORY, SAVE_GAME_THUMBS_DIRECTORY);
+
+            if (!savedGamesDirectory.Exists || !thumbnailsDirectory.Exists)
+                return false;
+
+            var thumbnailFileNames = new HashSet<string>(
+                thumbnailsDirectory.EnumerateFiles("*", SearchOption.TopDirectoryOnly)
+                    .Where(file => string.Equals(file.Extension, ".bmp", StringComparison.OrdinalIgnoreCase))
+                    .Select(file => Path.GetFileNameWithoutExtension(file.Name)),
+                StringComparer.OrdinalIgnoreCase);
+
+            if (thumbnailFileNames.Count == 0)
+                return false;
+
+            return savedGamesDirectory.EnumerateFiles("*.SAV", SearchOption.TopDirectoryOnly)
+                .Any(file => thumbnailFileNames.Contains(Path.GetFileNameWithoutExtension(file.Name)));
+        }
+
+        /// <summary>
+        /// A panel that displays a save game thumbnail scaled to fit its area while preserving
+        /// the thumbnail's aspect ratio.
+        /// </summary>
+        private sealed class SaveGameThumbnailPanel : XNAPanel
+        {
+            private const int PLACEHOLDER_FONT_INDEX = 0;
+
+            private Texture2D thumbnail;
+
+            public SaveGameThumbnailPanel(WindowManager windowManager) : base(windowManager)
+            {
+                InputEnabled = false;
+                BackgroundTexture = AssetLoader.CreateTexture(new Color(0, 0, 0, 128), 1, 1);
+                PanelBackgroundDrawMode = PanelBackgroundImageDrawMode.STRETCHED;
+            }
+
+            public string PlaceholderText { get; set; }
+
+            /// <summary>
+            /// Sets the thumbnail to display. The panel does not take ownership of the texture.
+            /// </summary>
+            public void SetThumbnail(Texture2D texture) => thumbnail = texture;
+
+            public override void Draw(GameTime gameTime)
+            {
+                DrawPanel();
+
+                if (thumbnail != null)
+                {
+                    float scale = Math.Min((float)Width / thumbnail.Width, (float)Height / thumbnail.Height);
+                    int drawWidth = Math.Max(1, (int)(thumbnail.Width * scale));
+                    int drawHeight = Math.Max(1, (int)(thumbnail.Height * scale));
+
+                    DrawTexture(thumbnail, new Rectangle((Width - drawWidth) / 2, (Height - drawHeight) / 2,
+                        drawWidth, drawHeight), Color.White);
+                }
+                else if (!string.IsNullOrEmpty(PlaceholderText))
+                {
+                    string placeholderText = Renderer.GetSafeString(PlaceholderText, PLACEHOLDER_FONT_INDEX);
+                    Vector2 textSize = Renderer.GetTextDimensions(placeholderText, PLACEHOLDER_FONT_INDEX);
+
+                    DrawStringWithShadow(placeholderText, PLACEHOLDER_FONT_INDEX,
+                        new Vector2((Width - (int)textSize.X) / 2, (Height - (int)textSize.Y) / 2),
+                        UISettings.ActiveSettings.TextColor);
+                }
+
+                DrawChildren(gameTime);
+
+                if (DrawBorders)
+                    DrawPanelBorders();
+            }
         }
     }
 }
